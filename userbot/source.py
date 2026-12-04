@@ -25,6 +25,7 @@ logger = logging.getLogger("userbot")
 QUALITY_PREF = os.environ.get("UB_QUALITY", "720")
 MAX_JOIN = 10          # bitta obuna so'rovida eng ko'pi bilan nechta kanalga a'zo bo'ladi
 MAX_GATE_ROUNDS = 4
+MAX_RESTART = 3        # obunadan keyin bosh menyu chiqsa /start <kod> ni eng ko'pi bilan necha marta qayta yuboradi
 MAX_RECHECK = 3        # a'zolik so'rovi yuborilgan kanallar uchun "tekshirish"ni qayta bosish soni
 MAX_FLOOD = int(os.environ.get("UB_MAX_FLOOD", "300"))   # shu soniyagacha FloodWait'ni kutamiz
 _JOINED: set[str] = set()                                # shu jarayonda a'zo bo'lingan havolalar (keyingi postlarda qayta urinmaslik uchun)
@@ -269,8 +270,13 @@ def _episode_batch(m, done: set, have: set, clicks: dict, min_ep: int, limit: in
 
 
 async def fetch_from_source(client, source_bot: str, code: str, post=None, notify=None,
-                            idle: float = 12.0, click_idle: float = 15.0, settle: float = 1.5, progress=None, only_after: int = 0):
-    """(info_text, {qism_raqami: telethon_message}, debug_matn) qaytaradi."""
+                            idle: float = 12.0, click_idle: float = 15.0, settle: float = 1.5, progress=None, only_after: int = 0,
+                            ep_limit: int = 0, soft_deadline: float = 0.0, stats: dict | None = None):
+    """(info_text, {qism_raqami: telethon_message}, debug_matn) qaytaradi.
+    ep_limit — shuncha qism olingach to'xtaydi (ko'p qismli animelarni bo'laklab olish uchun, 0 = cheksiz);
+    soft_deadline — shuncha soniyadan keyin yangi qism so'ramaydi va olinganini qaytaradi (0 = o'chiq);
+    stats["more"] = True — ep_limit/soft_deadline sababli to'xtadik, manbada yana qism bo'lishi mumkin."""
+    t_start = time.monotonic()
     async def say(text: str, replace: bool = False) -> None:
         if progress:
             await progress(text, replace)
@@ -289,6 +295,7 @@ async def fetch_from_source(client, source_bot: str, code: str, post=None, notif
     gate_rounds = 0
     gate_done = False
     rechecks = 0
+    restarts = 0                     # obunadan keyin bot bosh menyuga qaytsa — /start <kod> qayta yuboriladi
     pending: set[str] = set(_PENDING)
     ep_clicks: dict[int, int] = {}
     pages = 0
@@ -359,6 +366,14 @@ async def fetch_from_source(client, source_bot: str, code: str, post=None, notif
         await say(f"◌ Manba bot javob berdi ({len(got)} xabar), tugmalarni ko'ryapman...", True)
 
         for _ in range(MAX_STEPS):
+            if ep_limit and len(ep_msgs) + len(loose) >= ep_limit:
+                if stats is not None:
+                    stats["more"] = True
+                break
+            if soft_deadline and time.monotonic() - t_start > soft_deadline:
+                if stats is not None:
+                    stats["more"] = True
+                break
             latest = cards[max(cards)] if cards else None
             gate = latest if (latest is not None and _is_gate(latest)) else None
             if gate and not gate_done and gate_rounds < MAX_GATE_ROUNDS:
@@ -391,10 +406,19 @@ async def fetch_from_source(client, source_bot: str, code: str, post=None, notif
 
             act = _next_action(cards, done, pages, cur_ep, set(ep_msgs), ep_clicks, only_after)
             if not act:
+                if gate_rounds and not ep_msgs and not loose and restarts < MAX_RESTART:
+                    # Obuna/"Tekshirish"dan keyin bot kodni unutib bosh menyuni ko'rsatadi — so'rovni qayta yuboramiz
+                    restarts += 1
+                    await say(f"◌ Obunadan keyin bot bosh menyuga qaytdi — /start {payload} qayta yuborilyapti ({restarts}/{MAX_RESTART})...", True)
+                    await asyncio.sleep(2 * restarts)
+                    await conv.send_message(f"/start {payload}")
+                    await pull(idle)
+                    continue
                 break
             kind, m, b = act[0], act[1], act[2]
             if kind == "episode" and parallel_ok and captions_ok:
-                batch = _episode_batch(m, done, set(ep_msgs), ep_clicks, only_after, PARALLEL)
+                room = PARALLEL if not ep_limit else max(1, min(PARALLEL, ep_limit - len(ep_msgs) - len(loose)))
+                batch = _episode_batch(m, done, set(ep_msgs), ep_clicks, only_after, room)
                 if len(batch) > 1:                      # bir nechta qismni bir vaqtda so'raymiz — bot kechikishi bir marta to'lanadi
                     nums = [n for n, _ in batch]
                     await say(f"◌ {len(batch)} ta qism bir vaqtda so'ralyapti ({nums[0]}–{nums[-1]})...", True)

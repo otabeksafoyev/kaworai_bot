@@ -50,6 +50,16 @@ def parse_post(text: str) -> tuple[str | None, str | None, str | None]:
     return title or None, code, eng
 
 
+_TOTAL_RE = re.compile(r"(?i)qismlar(?:\s*soni)?\s*[:\-–—=]\s*(\d{1,4})")
+
+
+def total_eps(text: str | None) -> int | None:
+    """Postdagi 'Qismlar: 8' — kutilgan qismlar soni (topilmasa None)."""
+    m = _TOTAL_RE.search(text or "")
+    n = int(m.group(1)) if m else 0
+    return n or None
+
+
 def episode_no(caption: str | None) -> int | None:
     for p in EP_RE:
         m = p.search(caption or "")
