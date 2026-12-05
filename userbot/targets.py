@@ -90,7 +90,8 @@ class Target:
         """(yuborildi, bazada paydo bo'ldi)"""
         raise NotImplementedError
 
-    async def news(self, aid: int, ctype: str, eps: list[int], is_new: bool) -> int:
+    async def news(self, aid: int, ctype: str, eps: list[int], is_new: bool, skip: set | None = None) -> int:
+        """skip — oldin boshqa nishon e'lon qilgan kanal ID lari: ularga qayta yuborilmaydi (va yuborilganlari shu yerga qo'shiladi)."""
         raise NotImplementedError
 
 
@@ -203,7 +204,7 @@ class KaworaiTarget(Target):
         async with AsyncSessionLocal() as s:
             return (await s.execute(select(func.count(Series.id)).where(Series.anime_id == aid))).scalar() or 0
 
-    async def news(self, aid, ctype, eps, is_new) -> int:
+    async def news(self, aid, ctype, eps, is_new, skip: set | None = None) -> int:
         from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
         from database.engine import AsyncSessionLocal
         from database.models import Anime
@@ -214,6 +215,8 @@ class KaworaiTarget(Target):
             chans = await get_news_channels(s)
         names = _NEWS_GROUPS.get(ctype, {ctype})
         chans = [c for c in chans if (c.news_group or "").strip().lower() in names and c.channel_id]
+        if skip is not None:
+            chans = [c for c in chans if int(c.channel_id) not in skip]
         if not (anime and chans):
             return 0
         username = await _kaworai_bot_username()
@@ -231,6 +234,8 @@ class KaworaiTarget(Target):
                 else:
                     await rt.kaworai_bot.send_message(ch.channel_id, caption, reply_markup=kb, parse_mode="HTML")
                 sent += 1
+                if skip is not None:
+                    skip.add(int(ch.channel_id))
             except Exception:
                 logger.warning("Kaworai news xato (%s)", ch.channel_name, exc_info=True)
             await asyncio.sleep(0.5)
@@ -359,12 +364,14 @@ class YumoraTarget(Target):
             await asyncio.sleep(1.5)
         return sent, saved
 
-    async def news(self, aid, ctype, eps, is_new) -> int:
+    async def news(self, aid, ctype, eps, is_new, skip: set | None = None) -> int:
         from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
         pool = await self._pool()
         a = await pool.fetchrow("SELECT * FROM animes WHERE id = $1", aid)
         chans = [r["chat_id"] for r in await pool.fetch("SELECT DISTINCT chat_id FROM channels WHERE kind = 'news'")]
+        if skip is not None:
+            chans = [c for c in chans if int(c) not in skip]
         if not (a and chans):
             return 0
         title = html.escape(a["title"])
@@ -391,6 +398,8 @@ class YumoraTarget(Target):
                 else:
                     await bot.send_message(chat_id, text, reply_markup=markup, parse_mode="HTML")
                 sent += 1
+                if skip is not None:
+                    skip.add(int(chat_id))
             except Exception:
                 logger.warning("Yumora news xato (%s)", chat_id, exc_info=True)
             await asyncio.sleep(0.5)

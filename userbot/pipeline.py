@@ -355,12 +355,13 @@ async def _process_post(client, msg, cfg: dict, attempt: int, bag: dict, prog) -
 
     # Avtomatik rejim (/targets): bir nechta nishon bot, moslik foizi bo'yicha. Nishon yo'q bo'lsa — eski rejim.
     more = bool(stats.get("more")) or bool(ep_total and max(episodes) < ep_total)   # manbada yoki postda yana qism bor
+    news_state: dict = {}                          # nima qo'shildi — e'lon hammasi tugagach bir marta chiqadi
     if tcfgs:
         ok_ts = await _process_multi(client, msg, tcfgs, title, code, eng, ctype, info_text, episodes, poster,
                                      ai_task=bag.get("ai"), timings=timings, t0=t0, prog=prog,
-                                     ep_total=ep_total, final=not more)
+                                     ep_total=ep_total, final=not more, news_state=news_state)
         if ok_ts and more:
-            await _finish_rest(client, msg, cfg, attempt, prog, title, code, ctype, ok_ts, ep_total, t0)
+            await _finish_rest(client, msg, cfg, attempt, prog, title, code, ctype, ok_ts, ep_total, t0, news_state)
         return
 
     # 4) AI ma'lumot + tasdiq (nom noto'g'ri bo'lsa "boshqa nom bilan" qayta urinadi)
@@ -399,12 +400,35 @@ async def _process_post(client, msg, cfg: dict, attempt: int, bag: dict, prog) -
     await rt.notify(f"✓ Tayyor: <b>{esc(title)}</b>\n๏ Yuborildi: {sent}/{len(episodes)}  •  Bazada: {saved}")
     if more:                                       # ko'p qismli anime: qolganini bo'laklab olamiz
         await _finish_rest(client, msg, cfg, attempt, prog, title, code, ctype,
-                           [targets.make(dict(targets.DEFAULT_KAWORAI))], ep_total, t0)
+                           [targets.make(dict(targets.DEFAULT_KAWORAI))], ep_total, t0, {}, announce=False)
 
 
 # ═══════════ Avtomatik rejim: moslik foizi → mos nishon botlarga ═══════════
+def _note_news(news_state: dict, t, aid: int, is_new: bool, eps, ctype: str) -> None:
+    """E'lonni darrov yubormaymiz: nima qo'shilganini eslab qolamiz (bir necha bo'lakda qo'shilsa ham e'lon BIR marta chiqadi)."""
+    st = news_state.setdefault(t.cfg["id"], {"aid": aid, "is_new": bool(is_new), "eps": set(), "ctype": ctype})
+    st["eps"].update(eps)
+
+
+async def _announce(ts: list, news_state: dict, ctype: str) -> dict:
+    """Yig'ilgan e'lonlarni yuboradi: har bir kanalga bir marta (ikki bot bir xil kanalga yozmaydi).
+    Kaworai birinchi. {nishon_id: yuborilgan kanallar soni}"""
+    posted: set = set()
+    out: dict = {}
+    for t in sorted(ts, key=lambda x: x.kind != "kaworai"):
+        st = news_state.get(t.cfg["id"])
+        if not st or not st["eps"]:
+            continue
+        try:
+            out[t.cfg["id"]] = await t.news(st["aid"], st.get("ctype", ctype), sorted(st["eps"]), st["is_new"], posted)
+        except Exception:
+            logger.exception("news xato (%s)", t.name)
+            out[t.cfg["id"]] = 0
+    return out
+
+
 async def _deliver(t, client, title: str, ctype: str, info: dict, episodes: dict, poster: bytes | None,
-                   ep_total: int | None = None) -> str:
+                   ep_total: int | None = None, news_state: dict | None = None) -> str:
     """Bitta nishonga: yangi anime yoki faqat yangi qismlar + news. Adminga qisqa natija qatori qaytaradi."""
     try:
         aid = await t.find_existing(title)
@@ -420,21 +444,28 @@ async def _deliver(t, client, title: str, ctype: str, info: dict, episodes: dict
         sent, saved = await _bounded(t.upload(client, aid, ctype, new_eps), UPLOAD_TIMEOUT)
         if saved <= 0:
             return f"! {esc(t.name)}: ID {aid} — qismlar qabul qilinmadi (yuborildi {sent}/{len(new_eps)}). Kanal/admin huquqini tekshiring."
-        news = await t.news(aid, ctype, sorted(new_eps), is_new)
         what = "yangi anime" if is_new else f"yangi qism: {targets.range_text(list(new_eps))}"
+        if news_state is not None:                     # e'lon keyin, hammasi qo'shilgach, bir marta chiqadi
+            _note_news(news_state, t, aid, is_new, new_eps, ctype)
+            return f"✓ {esc(t.name)}: {what} • ID {aid} • qabul: {saved}/{len(new_eps)}"
+        news = await t.news(aid, ctype, sorted(new_eps), is_new)
         return f"✓ {esc(t.name)}: {what} • ID {aid} • qabul: {saved}/{len(new_eps)} • news: {news} ta kanal"
     except Exception as e:
         logger.exception("nishon %s xato", t.name)
         return f"✕ {esc(t.name)}: xato ({esc(type(e).__name__)})"
 
 
-async def _deliver_episodes(t, client, aid: int, ctype: str, new_eps: dict, news: bool = True) -> str:
-    """Mavjud animega faqat yangi qismlar + "Yangi qism qo'shildi" e'loni (news=False — e'lonsiz)."""
+async def _deliver_episodes(t, client, aid: int, ctype: str, new_eps: dict, news_state: dict | None = None) -> str:
+    """Mavjud animega faqat yangi qismlar + "Yangi qism qo'shildi" e'loni (news_state berilsa — e'lon keyinga qoldiriladi)."""
     try:
         sent, saved = await _bounded(t.upload(client, aid, ctype, new_eps), UPLOAD_TIMEOUT)
         if saved <= 0:
             return f"! {esc(t.name)}: ID {aid} — qismlar qabul qilinmadi (yuborildi {sent}/{len(new_eps)}). Kanal/admin huquqini tekshiring."
-        sent_news = await t.news(aid, ctype, sorted(new_eps), False) if news else None
+        if news_state is not None:
+            _note_news(news_state, t, aid, False, new_eps, ctype)
+            sent_news = None
+        else:
+            sent_news = await t.news(aid, ctype, sorted(new_eps), False)
         return (f"✓ {esc(t.name)}: {targets.range_text(list(new_eps))} qo'shildi • ID {aid} • qabul: {saved}/{len(new_eps)}"
                 + (f" • news: {sent_news} ta kanal" if sent_news is not None else ""))
     except Exception as e:
@@ -443,7 +474,7 @@ async def _deliver_episodes(t, client, aid: int, ctype: str, new_eps: dict, news
 
 
 async def _finish_episodes(client, msg, cfg: dict, title: str, code: str, ctype: str, ts: list, ep_total: int | None,
-                           prog, started: float) -> tuple[bool, str, bool]:
+                           prog, started: float, news_state: dict) -> tuple[bool, str, bool]:
     """Ko'p qismli animeda qolgan qismlarni bo'laklab (EP_CHUNK tadan) oladi va qo'shadi.
     Har bosqich oldidan bazadagi oxirgi qism qayta o'qiladi, shuning uchun qabul qilinmay qolgan qismlar keyingi bosqichda
     qayta olinadi. (tugadimi, sabab, tezroq_qayta_urinsinmi) qaytaradi."""
@@ -484,7 +515,7 @@ async def _finish_episodes(client, msg, cfg: dict, title: str, code: str, ctype:
         for t, aid, tlast in found:
             new_eps = targets.new_episodes(episodes, tlast)
             if new_eps:
-                jobs.append(_deliver_episodes(t, client, aid, await t.content_type_of(aid), new_eps, news=False))
+                jobs.append(_deliver_episodes(t, client, aid, await t.content_type_of(aid), new_eps, news_state))
         results = list(await asyncio.gather(*jobs)) if jobs else []
         await rt.notify(f"◈ <b>{esc(title)}</b> — davomi ({rnd}): {min(episodes)}–{max(episodes)}-qismlar\n" + "\n".join(results))
         if not stats.get("more") and not (ep_total and max(episodes) < ep_total):
@@ -492,23 +523,39 @@ async def _finish_episodes(client, msg, cfg: dict, title: str, code: str, ctype:
     return False, "bosqichlar chegarasiga yetdi", True
 
 
+async def _announce_report(ts: list, news_state: dict, ctype: str, title: str) -> None:
+    """Hamma qismlar qo'shilgach news kanallarga BIR marta e'lon chiqaradi va adminga qisqa hisobot beradi."""
+    sent = await _announce(ts, news_state, ctype)
+    if sent:
+        by = {t.cfg["id"]: t.name for t in ts}
+        await rt.notify(f"📣 <b>{esc(title)}</b> e'loni (bir marta): " + ", ".join(f"{esc(by.get(k, k))} — {n} ta kanal" for k, n in sent.items()))
+
+
 async def _finish_rest(client, msg, cfg: dict, attempt: int, prog, title: str, code: str, ctype: str, ts: list,
-                       ep_total: int | None, started: float) -> None:
-    """Birinchi bo'lak qo'shilgach qolgan qismlarni oladi; tugamasa (obuna, vaqt, manba) keyinroq qayta uriniladi."""
+                       ep_total: int | None, started: float, news_state: dict, announce: bool = True) -> None:
+    """Birinchi bo'lak qo'shilgach qolgan qismlarni oladi; tugamasa (obuna, vaqt, manba) keyinroq qayta uriniladi.
+    News e'loni hamma qism qo'shilgandan keyin BIR marta chiqadi (urinishlar tugasa — borlari uchun)."""
     key = (msg.chat_id, msg.id)
-    done, why, soon = await _finish_episodes(client, msg, cfg, title, code, ctype, ts, ep_total, prog, started)
+    done, why, soon = await _finish_episodes(client, msg, cfg, title, code, ctype, ts, ep_total, prog, started, news_state)
     if done:
         _PARTIAL.pop(key, None)
         await storage.mark_done(msg.chat_id, msg.id)
-        return await rt.notify(f"✓ <b>{esc(title)}</b>: barcha qismlar qo'shildi.")
+        await rt.notify(f"✓ <b>{esc(title)}</b>: barcha qismlar qo'shildi.")
+        if announce:
+            await _announce_report(ts, news_state, ctype, title)
+        return
     if attempt < MAX_RETRY:
-        _PARTIAL[key] = {"title": title, "code": code, "ctype": ctype, "cfgs": [dict(t.cfg) for t in ts], "ep_total": ep_total}
+        _PARTIAL[key] = {"title": title, "code": code, "ctype": ctype, "cfgs": [dict(t.cfg) for t in ts], "ep_total": ep_total,
+                         "news": news_state, "announce": announce}
         wait = 60 if soon else RETRY_MIN * 60
         asyncio.get_running_loop().call_later(wait, rt.queue.put_nowait, (msg, cfg, attempt + 1))
         return await rt.notify(f"! <b>{esc(title)}</b>: qismlar to'liq emas — {esc(why)}\n"
-                               f"◌ {max(1, wait // 60)} daqiqadan keyin qolganlari olinadi ({attempt + 1}/{MAX_RETRY}).")
+                               f"◌ {max(1, wait // 60)} daqiqadan keyin qolganlari olinadi ({attempt + 1}/{MAX_RETRY}).\n"
+                               + ("◌ News e'loni hamma qism qo'shilgach bir marta chiqadi." if announce else ""))
     _PARTIAL.pop(key, None)
     await rt.notify(f"✕ <b>{esc(title)}</b>: qolgan qismlar olinmadi — {esc(why)}\nBazada bor qismlar saqlanib qoldi.")
+    if announce:
+        await _announce_report(ts, news_state, ctype, title)
 
 
 async def _resume_partial(client, msg, cfg: dict, attempt: int, prog) -> None:
@@ -516,7 +563,8 @@ async def _resume_partial(client, msg, cfg: dict, attempt: int, prog) -> None:
     st = _PARTIAL[(msg.chat_id, msg.id)]
     ts = [targets.make(c) for c in st["cfgs"]]
     await prog.begin(st["title"], f"Qolgan qismlar ({attempt}/{MAX_RETRY}) • № manba kodi: {st['code']}")
-    await _finish_rest(client, msg, cfg, attempt, prog, st["title"], st["code"], st["ctype"], ts, st["ep_total"], time.monotonic())
+    await _finish_rest(client, msg, cfg, attempt, prog, st["title"], st["code"], st["ctype"], ts, st["ep_total"],
+                       time.monotonic(), st["news"], st["announce"])
 
 
 async def _process_folder_post(client, msg, cfg: dict, attempt: int, prog, title: str, code: str) -> None:
@@ -563,14 +611,19 @@ async def _process_folder_post(client, msg, cfg: dict, attempt: int, prog, title
     await prog.step(f"✓ Manba bot: {len(episodes)} ta yangi qism ({round(time.monotonic() - t0)}s)")
 
     jobs, lines = [], []
+    news_state: dict = {}
     for t, aid, last in found:
         new_eps = targets.new_episodes(episodes, last)
         if not new_eps:
             lines.append(f"= {esc(t.name)}: yangi qism yo'q ({last}-qismgacha bor)")
             continue
-        jobs.append(_deliver_episodes(t, client, aid, await t.content_type_of(aid), new_eps))
+        jobs.append(_deliver_episodes(t, client, aid, await t.content_type_of(aid), new_eps, news_state))
     await prog.step("◌ Qo'shilyapti: " + ", ".join(t.name for t, _, _ in found))
     results = list(await asyncio.gather(*jobs)) if jobs else []
+    if news_state:                                  # ikki bot bir xil kanalga ikki marta yozmasin
+        sent = await _announce([t for t, _, _ in found], news_state, "anime")
+        by = {t.cfg["id"]: t.name for t, _, _ in found}
+        results.append("📣 e'lon: " + ", ".join(f"{esc(by.get(k, k))} — {n} ta kanal" for k, n in sent.items()))
     if any(r.startswith("✓") for r in results):
         await storage.mark_done(msg.chat_id, msg.id)
     await rt.notify(f"◈ <b>{esc(title)}</b> — yangi qism ({esc(cfg.get('title') or 'papka')}):\n" + "\n".join(results + lines)
@@ -580,7 +633,7 @@ async def _process_folder_post(client, msg, cfg: dict, attempt: int, prog, title
 async def _process_multi(client, msg, tcfgs: list[dict], title: str, code: str, eng: str, ctype: str,
                          info_text: str, episodes: dict, poster: bytes | None,
                          ai_task=None, timings: dict | None = None, t0: float | None = None, prog=None,
-                         ep_total: int | None = None, final: bool = True) -> list | None:
+                         ep_total: int | None = None, final: bool = True, news_state: dict | None = None) -> list | None:
     """Qo'shilgan (✓/=) bo'lsa — mos nishonlar ro'yxatini qaytaradi, aks holda None.
     final=False — manbada hali qism bor: post "bajarildi" deb belgilanmaydi."""
     step = prog.step if prog else _noop
@@ -639,11 +692,17 @@ async def _process_multi(client, msg, tcfgs: list[dict], title: str, code: str, 
     await step("◌ Qo'shilyapti: " + ", ".join(t.name for t in ok_ts))
 
     td = time.monotonic()
-    results = list(await asyncio.gather(*(_deliver(t, client, title, ctype, info, episodes, poster, ep_total) for t in ok_ts)))
+    results = list(await asyncio.gather(*(_deliver(t, client, title, ctype, info, episodes, poster, ep_total, news_state) for t in ok_ts)))
     timings["yuklash"] = round(time.monotonic() - td)
     delivered = any(r.startswith(("✓", "=")) for r in results)
     if delivered and final:
         await storage.mark_done(msg.chat_id, msg.id)
+    if news_state is not None:
+        if final:                                   # qismlar bitta bo'lakda tugadi — e'lon hozir, har kanalga bir marta
+            sent = await _announce(ok_ts, news_state, ctype)
+            results = [r + (f" • news: {sent[t.cfg['id']]} ta kanal" if t.cfg["id"] in sent else "") for r, t in zip(results, ok_ts)]
+        elif delivered:
+            results.append("◌ News e'loni qolgan qismlar qo'shilgach bir marta chiqadi")
     spent = " • ".join(f"{k} {v}s" for k, v in timings.items())
     await rt.notify(f"◈ <b>{esc(title)}</b> — natija:\n" + "\n".join(results)
                     + f"\n⏱ jami {round(time.monotonic() - t0)}s ({spent})")
