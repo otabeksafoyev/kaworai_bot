@@ -407,6 +407,26 @@ def _ago(ts: float) -> str:
     return f"{d} soniya oldin" if d < 90 else f"{d // 60} daqiqa oldin" if d < 5400 else f"{d // 3600} soat oldin"
 
 
+def _pending_text(news_line: str) -> str:
+    """/status ga qo'shimcha: yarim qolgan animelar va a'zolik tasdig'i kutilayotgan kanallar."""
+    from . import pipeline, source
+    out = []
+    for st in pipeline._PARTIAL.values():
+        added = max((len(v["eps"]) for v in st["news"].values()), default=0)
+        out.append(f"• {html.escape(st['title'])} — jami {st['ep_total'] or '?'} qism, qo'shildi {added}+ "
+                   f"(urinish {st['attempt']}/{pipeline.MAX_RETRY})")
+    text = ("\n⏳ Yarim qolgan animelar (qolgan qismlari olinadi, e'lon oxirida bir marta):\n" + "\n".join(out)) if out else ""
+    if source._PENDING:
+        names = [html.escape(source._PENDING_INFO.get(u) or u) for u in sorted(source._PENDING)]
+        text += f"\n⏳ A'zolik tasdig'i kutilayotgan kanallar ({len(names)}): " + ", ".join(names)
+    return text + news_line
+
+
+async def _targets_news_text() -> str:
+    off = [t["name"] for t in await storage.load_targets() if not t.get("news", True)]
+    return ("\n📣 E'lon o'chirilgan botlar: " + ", ".join(html.escape(x) for x in off)) if off else ""
+
+
 async def _status_text() -> str:
     items = await storage.load_watches()
     c = rt.client
@@ -431,7 +451,7 @@ async def _status_text() -> str:
     fl_line = (f"\n📁 Papkalar: {len(fl)} (jami {sum(len(f['channels']) for f in fl)} kanal, yangi qism rejimi)" if fl else "")
     return (f"◈ Userbot: {'✓ ishlayapti' if connected else '✕ o‘chiq'}\n≡ Telegram: {tg}\n"
             f"⌕ Kuzatuv kanallari ({len(items)}):\n" + ("\n".join(rows) or "—") + fl_line
-            + f"\n◌ Navbatda: {rt.queue.qsize()} • hozir: {work}\n⏱ Ishlayapti: {up}")
+            + f"\n◌ Navbatda: {rt.queue.qsize()} • hozir: {work}\n⏱ Ishlayapti: {up}" + _pending_text(await _targets_news_text()))
 
 
 @router.message(Command("status"))

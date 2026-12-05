@@ -236,7 +236,9 @@ MAX_RETRY = int(os.environ.get("UB_MAX_RETRY", "6"))
 EP_CHUNK = int(os.environ.get("UB_EP_CHUNK", "15"))               # ko'p qismli animeda manba botdan bir bosqichda nechta qism olinadi
 MAX_CHUNKS = int(os.environ.get("UB_MAX_CHUNKS", "12"))           # bir urinishda eng ko'pi bilan nechta bosqich
 FINISH_BUDGET = int(os.environ.get("UB_FINISH_BUDGET", "1000"))   # qolgan qismlarni olishga bir urinishda ketadigan eng ko'p soniya (POST_TIMEOUT dan kam bo'lsin)
+GAP_MAX = int(os.environ.get("UB_GAP_MAX", "30"))                 # orada tushib qolgan qismlardan bir urinishda eng ko'pi bilan nechtasi olinadi
 _PARTIAL: dict = {}      # (chat_id, post_id) -> qismlari to'liq qo'shilmagan post holati (keyingi urinishda davom ettirish uchun)
+_GAP_TRIED: set = set()  # (nom, so'ralgan qismlar) — bir xil to'ldirishni qayta-qayta urinmaslik uchun
 
 
 async def _noop(*a, **k) -> None:
@@ -244,13 +246,13 @@ async def _noop(*a, **k) -> None:
 
 
 async def _fetch(client, cfg: dict, code: str, msg, prog, only_after: int = 0, ep_limit: int = 0,
-                 stats: dict | None = None) -> tuple:
+                 stats: dict | None = None, only_eps: set | None = None) -> tuple:
     """Manba bot bilan suhbat — vaqt chegarasi bilan (qotib qolsa SourceBlocked: keyinroq qayta uriniladi).
     ep_limit > 0 bo'lsa: shuncha qism olingach (yoki vaqt tugayapti) to'xtaydi va olinganini qaytaradi; stats["more"] — yana bor."""
     try:
         return await _bounded(
             fetch_from_source(client, cfg["source_bot"], code, post=msg, notify=rt.notify, progress=prog.step,
-                              only_after=only_after, ep_limit=ep_limit, stats=stats,
+                              only_after=only_after, ep_limit=ep_limit, stats=stats, only_eps=only_eps,
                               soft_deadline=max(60, FETCH_TIMEOUT - 40) if ep_limit else 0),
             FETCH_TIMEOUT)
     except asyncio.TimeoutError:
@@ -362,6 +364,11 @@ async def _process_post(client, msg, cfg: dict, attempt: int, bag: dict, prog) -
                                      ep_total=ep_total, final=not more, news_state=news_state)
         if ok_ts and more:
             await _finish_rest(client, msg, cfg, attempt, prog, title, code, ctype, ok_ts, ep_total, t0, news_state)
+        elif ok_ts:
+            try:
+                await _fill_gaps(client, cfg, code, msg, prog, title, ctype, ok_ts)
+            except Exception:
+                logger.warning("[%s] tushib qolgan qismlarni to'ldirishda xato", title, exc_info=True)
         return
 
     # 4) AI ma'lumot + tasdiq (nom noto'g'ri bo'lsa "boshqa nom bilan" qayta urinadi)
@@ -418,6 +425,9 @@ async def _announce(ts: list, news_state: dict, ctype: str) -> dict:
     for t in sorted(ts, key=lambda x: x.kind != "kaworai"):
         st = news_state.get(t.cfg["id"])
         if not st or not st["eps"]:
+            continue
+        if not t.news_on:                              # /targets da bu botning e'loni o'chirilgan
+            logger.info("[%s] e'lon o'chirilgan — yuborilmadi", t.name)
             continue
         try:
             out[t.cfg["id"]] = await t.news(st["aid"], st.get("ctype", ctype), sorted(st["eps"]), st["is_new"], posted)
@@ -531,6 +541,93 @@ async def _announce_report(ts: list, news_state: dict, ctype: str, title: str) -
         await rt.notify(f"📣 <b>{esc(title)}</b> e'loni (bir marta): " + ", ".join(f"{esc(by.get(k, k))} — {n} ta kanal" for k, n in sent.items()))
 
 
+# ── yarim qolgan postlarni bazada saqlash (Railway qayta ishga tushsa ham davom etadi) ──
+def _partials_json() -> dict:
+    return {f"{c}:{m}": {**st, "news": {k: {**v, "eps": sorted(v["eps"])} for k, v in st["news"].items()}}
+            for (c, m), st in _PARTIAL.items()}
+
+
+async def _save_partials() -> None:
+    try:
+        await storage.save_partials(_partials_json())
+    except Exception:
+        logger.warning("yarim qolgan postlar saqlanmadi", exc_info=True)
+
+
+async def restore_partials(client) -> int:
+    """Ishga tushganda bazadan yarim qolgan postlarni tiklaydi va qolgan qismlarini olishni navbatga qo'yadi."""
+    n = 0
+    for k, st in (await storage.load_partials()).items():
+        try:
+            chat_id, mid = (int(x) for x in k.split(":"))
+            m = await client.get_messages(chat_id, ids=mid)
+        except Exception:
+            logger.warning("yarim qolgan post %s tiklanmadi", k, exc_info=True)
+            continue
+        if not m or not st.get("cfg"):
+            continue
+        news = {tid: {**v, "eps": set(v.get("eps") or [])} for tid, v in (st.get("news") or {}).items()}
+        _PARTIAL[(chat_id, mid)] = {**st, "news": news}
+        asyncio.get_running_loop().call_later(30 + 5 * n, rt.queue.put_nowait, (m, st["cfg"], max(1, int(st.get("attempt", 1)))))
+        n += 1
+    await _save_partials()
+    if n:
+        await rt.notify(f"◌ Ishga tushganda {n} ta yarim qolgan post topildi — qolgan qismlari olinadi.")
+    return n
+
+
+async def _set_totals(ts: list, title: str, ep_total: int | None) -> None:
+    """Hammasi qo'shilgach anime kartasidagi jami qismlar sonini haqiqiy holatga keltiradi."""
+    for t in ts:
+        try:
+            aid = await t.find_existing(title)
+            if aid:
+                await t.set_total(aid, max(ep_total or 0, await t.max_episode(aid)))
+        except Exception:
+            logger.warning("[%s] %s: jami qismlar yangilanmadi", title, t.name, exc_info=True)
+
+
+async def _fill_gaps(client, cfg: dict, code: str, msg, prog, title: str, ctype: str, ts: list) -> int:
+    """Bazada orada tushib qolgan qismlarni (masalan 6 yo'q, 7–15 bor) manba botdan BIR marta qayta oladi.
+    Qo'shilgan qismlar soni qaytariladi. E'lon qilinmaydi (ular allaqachon e'lon qilingan oraliqda)."""
+    found = []
+    for t in ts:
+        try:
+            aid = await t.find_existing(title)
+            have = await t.episode_numbers(aid) if aid else set()
+        except Exception:
+            logger.warning("[%s] %s: qismlar ro'yxati olinmadi", title, t.name, exc_info=True)
+            continue
+        miss = set(range(1, max(have) + 1)) - have if have else set()
+        if miss:
+            found.append((t, aid, miss))
+    if not found:
+        return 0
+    wanted = set(sorted(set().union(*(m for _, _, m in found)))[:GAP_MAX])
+    key = (title.lower(), tuple(sorted(wanted)))
+    if key in _GAP_TRIED:
+        return 0
+    _GAP_TRIED.add(key)
+    await prog.step(f"◌ Orada tushib qolgan qismlar: {targets.range_text(list(wanted))} — manba botdan olyapman...")
+    try:
+        _, episodes, _ = await _fetch(client, cfg, code, msg, prog, only_eps=wanted, ep_limit=max(EP_CHUNK, len(wanted)))
+    except Exception as e:
+        logger.warning("[%s] tushib qolgan qismlar olinmadi: %s", title, e)
+        return 0
+    if not episodes:
+        await prog.step("! Manba botda tushib qolgan qismlar topilmadi")
+        return 0
+    jobs = []
+    for t, aid, miss in found:
+        eps = {n: m for n, m in episodes.items() if n in miss}
+        if eps:
+            jobs.append(_deliver_episodes(t, client, aid, await t.content_type_of(aid), eps, {}))
+    results = list(await asyncio.gather(*jobs)) if jobs else []
+    if results:
+        await rt.notify(f"◈ <b>{esc(title)}</b> — tushib qolgan qismlar to'ldirildi:\n" + "\n".join(results))
+    return sum(1 for r in results if r.startswith("✓"))
+
+
 async def _finish_rest(client, msg, cfg: dict, attempt: int, prog, title: str, code: str, ctype: str, ts: list,
                        ep_total: int | None, started: float, news_state: dict, announce: bool = True) -> None:
     """Birinchi bo'lak qo'shilgach qolgan qismlarni oladi; tugamasa (obuna, vaqt, manba) keyinroq qayta uriniladi.
@@ -538,7 +635,13 @@ async def _finish_rest(client, msg, cfg: dict, attempt: int, prog, title: str, c
     key = (msg.chat_id, msg.id)
     done, why, soon = await _finish_episodes(client, msg, cfg, title, code, ctype, ts, ep_total, prog, started, news_state)
     if done:
+        try:
+            await _fill_gaps(client, cfg, code, msg, prog, title, ctype, ts)
+        except Exception:
+            logger.warning("[%s] tushib qolgan qismlarni to'ldirishda xato", title, exc_info=True)
+        await _set_totals(ts, title, ep_total)
         _PARTIAL.pop(key, None)
+        await _save_partials()
         await storage.mark_done(msg.chat_id, msg.id)
         await rt.notify(f"✓ <b>{esc(title)}</b>: barcha qismlar qo'shildi.")
         if announce:
@@ -546,13 +649,16 @@ async def _finish_rest(client, msg, cfg: dict, attempt: int, prog, title: str, c
         return
     if attempt < MAX_RETRY:
         _PARTIAL[key] = {"title": title, "code": code, "ctype": ctype, "cfgs": [dict(t.cfg) for t in ts], "ep_total": ep_total,
-                         "news": news_state, "announce": announce}
+                         "news": news_state, "announce": announce, "cfg": cfg, "attempt": attempt + 1}
+        await _save_partials()
         wait = 60 if soon else RETRY_MIN * 60
         asyncio.get_running_loop().call_later(wait, rt.queue.put_nowait, (msg, cfg, attempt + 1))
         return await rt.notify(f"! <b>{esc(title)}</b>: qismlar to'liq emas — {esc(why)}\n"
                                f"◌ {max(1, wait // 60)} daqiqadan keyin qolganlari olinadi ({attempt + 1}/{MAX_RETRY}).\n"
                                + ("◌ News e'loni hamma qism qo'shilgach bir marta chiqadi." if announce else ""))
     _PARTIAL.pop(key, None)
+    await _save_partials()
+    await _set_totals(ts, title, ep_total)
     await rt.notify(f"✕ <b>{esc(title)}</b>: qolgan qismlar olinmadi — {esc(why)}\nBazada bor qismlar saqlanib qoldi.")
     if announce:
         await _announce_report(ts, news_state, ctype, title)

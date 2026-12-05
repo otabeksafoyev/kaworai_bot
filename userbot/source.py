@@ -11,6 +11,7 @@ Tugma bosilganda bot callback'ga javob bermasa ham (timeout) kelgan videolar yig
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import os
 import re
@@ -30,6 +31,7 @@ MAX_RECHECK = 3        # a'zolik so'rovi yuborilgan kanallar uchun "tekshirish"n
 MAX_FLOOD = int(os.environ.get("UB_MAX_FLOOD", "300"))   # shu soniyagacha FloodWait'ni kutamiz
 _JOINED: set[str] = set()                                # shu jarayonda a'zo bo'lingan havolalar (keyingi postlarda qayta urinmaslik uchun)
 _PENDING: set[str] = set()                               # a'zolik so'rovi yuborilgan (tasdiq kutilayotgan) havolalar
+_PENDING_INFO: dict[str, str] = {}                       # havola -> kanal nomi (adminga ko'rsatish uchun)
 
 
 class _BotChat:
@@ -145,6 +147,20 @@ def _is_gate(m) -> bool:
     return bool(_GATE_TEXT_RE.search(m.message or "") or has_check)
 
 
+async def _invite_title(client, path: str) -> str:
+    """Taklif havolasi (+xxxx) ortidagi kanal nomi; bilib bo'lmasa havolaning o'zi."""
+    try:
+        if path.startswith("+") or path.lower().startswith("joinchat/"):
+            h = path.lstrip("+") if path.startswith("+") else path.split("/", 1)[1]
+            r = await asyncio.wait_for(client(functions.messages.CheckChatInviteRequest(h)), 15)
+            title = getattr(r, "title", None) or getattr(getattr(r, "chat", None), "title", None)
+            if title:
+                return str(title)
+    except Exception:
+        pass
+    return path
+
+
 async def _join(client, url: str, notify=None) -> tuple[str, str | None]:
     """Kanalga a'zo bo'ladi. (holat, matn): holat — ok | pending | failed | skip."""
     m = _TME_RE.match(url.strip())
@@ -172,7 +188,9 @@ async def _join(client, url: str, notify=None) -> tuple[str, str | None]:
             _JOINED.add(url)
             return "ok", None
         except errors.InviteRequestSentError:
-            return "pending", f"! {path}: a'zolik so'rovi yuborildi (admin tasdiqlashi kerak)"
+            name = await _invite_title(client, path)
+            _PENDING_INFO[url] = name
+            return "pending", f"! {html.escape(name)}: a'zolik so'rovi yuborildi — kanal admini tasdiqlashi kerak ({html.escape(url)})"
         except errors.FloodWaitError as e:
             if attempt == 0 and e.seconds <= MAX_FLOOD:
                 logger.warning("a'zo bo'lishda FloodWait %ss (%s) — kutaman", e.seconds, path)
@@ -227,7 +245,7 @@ def _key(m, b, extra=None) -> tuple:
 
 
 def _next_action(cards: dict, done: set, pages: int, cur_ep=None, have: set | None = None, clicks: dict | None = None,
-                 min_ep: int = 0):
+                 min_ep: int = 0, only_eps: set | None = None):
     """('quality'|'episode'|'next', xabar, tugma[, boshqa_sifatlar]) yoki None."""
     msgs = [cards[k] for k in sorted(cards, reverse=True)]
     for m in msgs:                                        # 1) sifat tanlovi (har bir qism uchun alohida)
@@ -243,6 +261,7 @@ def _next_action(cards: dict, done: set, pages: int, cur_ep=None, have: set | No
                     and _key(m, b) not in done
                     and int(mm.group(1)) not in have                      # bu qism allaqachon olingan
                     and int(mm.group(1)) > min_ep                         # faqat yangi qismlar (min_ep dan keyingilar)
+                    and (only_eps is None or int(mm.group(1)) in only_eps)   # yoki faqat so'ralgan (tushib qolgan) qismlar
                     and clicks.get(int(mm.group(1)), 0) < MAX_CLICKS_PER_EP):
                 eps.append((int(mm.group(1)), m, b))
     if eps:
@@ -257,13 +276,14 @@ def _next_action(cards: dict, done: set, pages: int, cur_ep=None, have: set | No
     return None
 
 
-def _episode_batch(m, done: set, have: set, clicks: dict, min_ep: int, limit: int) -> list:
+def _episode_batch(m, done: set, have: set, clicks: dict, min_ep: int, limit: int, only_eps: set | None = None) -> list:
     """Bir xabardagi bosilmagan qism tugmalari (raqam bo'yicha), parallel so'rash uchun."""
     out = []
     for b in flat_buttons(m):
         mm = _EP_BTN_RE.match(b.text or "")
         if (mm and getattr(b, "data", None) and not _SKIP_BTN_RE.search(b.text) and not _quality_value(b.text)
                 and _key(m, b) not in done and int(mm.group(1)) not in have and int(mm.group(1)) > min_ep
+                and (only_eps is None or int(mm.group(1)) in only_eps)
                 and clicks.get(int(mm.group(1)), 0) < MAX_CLICKS_PER_EP):
             out.append((int(mm.group(1)), b))
     return sorted(out, key=lambda x: x[0])[:limit]
@@ -271,11 +291,13 @@ def _episode_batch(m, done: set, have: set, clicks: dict, min_ep: int, limit: in
 
 async def fetch_from_source(client, source_bot: str, code: str, post=None, notify=None,
                             idle: float = 12.0, click_idle: float = 15.0, settle: float = 1.5, progress=None, only_after: int = 0,
-                            ep_limit: int = 0, soft_deadline: float = 0.0, stats: dict | None = None):
+                            ep_limit: int = 0, soft_deadline: float = 0.0, stats: dict | None = None,
+                            only_eps: set | None = None):
     """(info_text, {qism_raqami: telethon_message}, debug_matn) qaytaradi.
     ep_limit — shuncha qism olingach to'xtaydi (ko'p qismli animelarni bo'laklab olish uchun, 0 = cheksiz);
     soft_deadline — shuncha soniyadan keyin yangi qism so'ramaydi va olinganini qaytaradi (0 = o'chiq);
-    stats["more"] = True — ep_limit/soft_deadline sababli to'xtadik, manbada yana qism bo'lishi mumkin."""
+    stats["more"] = True — ep_limit/soft_deadline sababli to'xtadik, manbada yana qism bo'lishi mumkin;
+    only_eps — faqat shu raqamdagi qismlar olinadi (bazada orada tushib qolganlarini to'ldirish uchun)."""
     t_start = time.monotonic()
     async def say(text: str, replace: bool = False) -> None:
         if progress:
@@ -370,6 +392,8 @@ async def fetch_from_source(client, source_bot: str, code: str, post=None, notif
                 if stats is not None:
                     stats["more"] = True
                 break
+            if only_eps is not None and only_eps <= set(ep_msgs):
+                break                                   # so'ralgan hamma qism olindi
             if soft_deadline and time.monotonic() - t_start > soft_deadline:
                 if stats is not None:
                     stats["more"] = True
@@ -404,7 +428,7 @@ async def fetch_from_source(client, source_bot: str, code: str, post=None, notif
                 cards[gate.id] = await _refresh(client, gate)
                 continue
 
-            act = _next_action(cards, done, pages, cur_ep, set(ep_msgs), ep_clicks, only_after)
+            act = _next_action(cards, done, pages, cur_ep, set(ep_msgs), ep_clicks, only_after, only_eps)
             if not act:
                 if gate_rounds and not ep_msgs and not loose and restarts < MAX_RESTART:
                     # Obuna/"Tekshirish"dan keyin bot kodni unutib bosh menyuni ko'rsatadi — so'rovni qayta yuboramiz
@@ -418,7 +442,7 @@ async def fetch_from_source(client, source_bot: str, code: str, post=None, notif
             kind, m, b = act[0], act[1], act[2]
             if kind == "episode" and parallel_ok and captions_ok:
                 room = PARALLEL if not ep_limit else max(1, min(PARALLEL, ep_limit - len(ep_msgs) - len(loose)))
-                batch = _episode_batch(m, done, set(ep_msgs), ep_clicks, only_after, room)
+                batch = _episode_batch(m, done, set(ep_msgs), ep_clicks, only_after, room, only_eps)
                 if len(batch) > 1:                      # bir nechta qismni bir vaqtda so'raymiz — bot kechikishi bir marta to'lanadi
                     nums = [n for n, _ in batch]
                     await say(f"◌ {len(batch)} ta qism bir vaqtda so'ralyapti ({nums[0]}–{nums[-1]})...", True)
@@ -480,7 +504,8 @@ async def fetch_from_source(client, source_bot: str, code: str, post=None, notif
         if missing:
             lines.append("Bot a'zo emas deb ko'rsatayotgan kanallar: " + ", ".join(missing))
         if pending:
-            lines.append(f"A'zolik so'rovi tasdiqlanishini kutyapman: {len(pending)} ta")
+            lines.append(f"A'zolik so'rovi tasdiqlanishini kutyapman: {len(pending)} ta (kanal adminlari tasdiqlashi kerak):")
+            lines += [f"  • {_PENDING_INFO.get(u) or u} — {u}" for u in sorted(pending)]
         if alerts:
             lines.append("Bot ogohlantirishi: " + alerts[-1][:150])
         raise SourceBlocked("\n".join(lines))

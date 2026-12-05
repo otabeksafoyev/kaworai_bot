@@ -75,12 +75,15 @@ async def _list_view() -> tuple[str, InlineKeyboardMarkup]:
 
 def _panel_view(t: dict) -> tuple[str, InlineKeyboardMarkup]:
     on = t.get("enabled", True)
+    news_on = t.get("news", True)
     extra = f"\n@{html.escape(t['bot_username'])}" if t.get("bot_username") else ""
     only = "\nFaqat anime qabul qiladi." if t["kind"] == "yumora" else "\nAnime, dorama, serial, kino."
     text = (f"{DIV}\n◈ <b>{html.escape(t['name'])}</b>  ({t['kind']}){extra}\n"
-            f"% Chegara: <b>{t['min_percent']}%</b>\nHolat: {'✓ yoqilgan' if on else '✕ o‘chirilgan'}{only}\n{DIV}")
+            f"% Chegara: <b>{t['min_percent']}%</b>\nHolat: {'✓ yoqilgan' if on else '✕ o‘chirilgan'}{only}\n"
+            f"📣 News e'loni: {'✓ yoqilgan' if news_on else '✕ o‘chirilgan'}\n{DIV}")
     kb = [[_btn("% Foizni o'zgartirish", f"tg:pct:{t['id']}")],
-          [_btn("✕ O'chirish" if on else "✓ Yoqish", f"tg:tog:{t['id']}")]]
+          [_btn("✕ O'chirish" if on else "✓ Yoqish", f"tg:tog:{t['id']}")],
+          [_btn(f"📣 E'lon: {'✓ yoqilgan' if news_on else '✕ o‘chirilgan'}", f"tg:news:{t['id']}")]]
     if t["kind"] != "kaworai":
         kb.append([_btn("🗑 Butunlay olib tashlash", f"tg:del:{t['id']}")])
     kb.append([_btn("← Orqaga", "tg:list")])
@@ -161,6 +164,23 @@ async def cb_toggle(call: CallbackQuery):
             text, kb = _panel_view(t)
             await _show(call, text, kb)
             return await call.answer("✓")
+    await call.answer("Topilmadi", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("tg:news:"))
+async def cb_news(call: CallbackQuery):
+    """Shu botning news kanallarga e'lonini yoqish/o'chirish (qismlar baribir qo'shiladi)."""
+    if not _is_admin(call.from_user.id):
+        return await call.answer()
+    tid = call.data.split(":", 2)[2]
+    items = await _current()
+    for t in items:
+        if t["id"] == tid:
+            t["news"] = not t.get("news", True)
+            await storage.save_targets(items)
+            text, kb = _panel_view(t)
+            await _show(call, text, kb)
+            return await call.answer("✓ E'lon yoqildi" if t["news"] else "✓ E'lon o'chirildi")
     await call.answer("Topilmadi", show_alert=True)
 
 

@@ -5,12 +5,13 @@ import asyncio
 import logging
 import os
 import time
+from datetime import datetime, timedelta, timezone
 
 from telethon import events, utils
 from telethon.tl import types as T
 
 from . import folders, storage
-from .pipeline import process_post
+from .pipeline import process_post, restore_partials
 from .runtime import rt
 
 logger = logging.getLogger("userbot")
@@ -18,6 +19,9 @@ logger = logging.getLogger("userbot")
 POST_TIMEOUT = int(os.environ.get("UB_POST_TIMEOUT", "1500"))        # bitta post eng ko'pi bilan necha soniya (qotib qolmasligi uchun)
 FOLDER_REFRESH = int(os.environ.get("UB_FOLDER_REFRESH", str(6 * 3600)))    # papkalarni necha soniyada qayta o'qiydi
 HEALTH_INTERVAL = int(os.environ.get("UB_HEALTH_INTERVAL", "120"))   # sessiya holatini necha soniyada tekshiradi
+CATCHUP_MAX = int(os.environ.get("UB_CATCHUP_MAX", "20"))            # ishga tushganda har bir kanalning oxirgi nechta postiga qaraladi
+CATCHUP_HOURS = int(os.environ.get("UB_CATCHUP_HOURS", "48"))        # shundan eski postlar o'tkazib yuboriladi
+_caught_up = False
 
 
 def describe_watches(items: list[dict]) -> str:
@@ -85,7 +89,53 @@ async def start_watcher() -> None:
             await rt.notify(f"✕ Kuzatuv kanali ({cfg.get('title') or cfg['channel']}) topilmadi — akkaunt kanalga a'zo ekanini tekshiring ({type(e).__name__}).")
 
 
+async def catch_up() -> None:
+    """Userbot o'chiq turganda (deploy, uzilish) chiqqan postlarni topadi: har bir kanalda oxirgi ishlangan postdan keyingilari
+    navbatga qo'yiladi. Kanal birinchi marta ko'rilsa — faqat belgilab qo'yiladi (eski postlar qayta ishlanmaydi)."""
+    global _caught_up
+    if _caught_up or not rt.client:
+        return
+    _caught_up = True
+    seen = await storage.get_seen()
+    watches = await storage.load_watches()
+    cfgs = list(watches) + list(folders.watch_map(await storage.load_folders(), {w["channel"] for w in watches}).values())
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=CATCHUP_HOURS)
+    queued = 0
+    for cfg in cfgs:
+        key = str(cfg["channel"])
+        try:
+            cid = int(cfg["channel"])
+            cid = utils.resolve_id(cid)[0] if cid < 0 else cid
+            msgs = [m for m in await rt.client.get_messages(T.PeerChannel(cid), limit=CATCHUP_MAX) if m]
+        except Exception as e:
+            logger.warning("o'tkazib yuborilgan postlar tekshirilmadi (%s): %s: %s", cfg.get("title") or key, type(e).__name__, e)
+            continue
+        if not msgs:
+            continue
+        top = max(m.id for m in msgs)
+        if key not in seen:
+            await storage.mark_seen(key, top)
+            continue
+        fresh = sorted((m for m in msgs if m.id > int(seen[key]) and (m.message or "").strip()
+                        and m.date and m.date >= cutoff), key=lambda m: m.id)
+        if not fresh:
+            await storage.mark_seen(key, top)
+            continue
+        for m in fresh:
+            await rt.queue.put((m, cfg))
+            queued += 1
+        logger.info("[%s] o'tkazib yuborilgan %s ta post navbatga qo'yildi", cfg.get("title") or key, len(fresh))
+    if queued:
+        await rt.notify(f"◌ Userbot o'chiq turganda chiqqan {queued} ta post topildi — qayta ishlanyapti.")
+
+
 async def worker() -> None:
+    if rt.client:
+        try:
+            await restore_partials(rt.client)
+            await catch_up()
+        except Exception:
+            logger.exception("ishga tushishda tiklash/catch-up xato")
     while True:
         msg, cfg, *rest = await rt.queue.get()
         rt.current, rt.current_since = f"{cfg.get('title') or cfg['channel']} / post {msg.id}", time.time()
@@ -99,6 +149,10 @@ async def worker() -> None:
             await rt.notify("✕ Ichki xato yuz berdi (loglarga qarang).")
         finally:
             rt.current = None
+            try:                                           # shu kanalda shu postgacha ishlandi (ishga tushganda qayta ko'rilmasin)
+                await storage.mark_seen(str(cfg["channel"]), msg.id)
+            except Exception:
+                logger.warning("oxirgi ishlangan post belgilanmadi", exc_info=True)
 
 
 async def health_loop() -> None:

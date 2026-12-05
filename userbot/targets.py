@@ -15,6 +15,7 @@ import re
 from telethon.errors import FloodWaitError
 
 from . import storage
+from .parsers import title_token
 from .runtime import rt
 
 logger = logging.getLogger("userbot")
@@ -27,7 +28,8 @@ DEFAULT_KAWORAI = {"id": "kaworai", "kind": "kaworai", "name": "Kaworai", "min_p
 def norm_title(t: str) -> str:
     """Nomlarni solishtirish uchun: kichik harf, yil/qavs, belgilar va ortiqcha bo'shliqlarsiz."""
     t = re.sub(r"[\(\[]\s*(?:19|20)\d{2}\s*[\)\]]", " ", (t or "").lower())
-    t = re.sub(r"[^\w\s]", " ", t.replace("ʻ", "'").replace("’", "'").replace("`", "'"))
+    t = re.sub(r"[ʻ’‘`']", "", t)                       # tutuq belgisi yo'qoladi: "O'lgan" == "Olgan"
+    t = re.sub(r"[^\w\s]", " ", t)
     return re.sub(r"\s+", " ", t).strip()
 
 
@@ -82,6 +84,18 @@ class Target:
 
     async def max_episode(self, aid: int) -> int:
         raise NotImplementedError
+
+    async def episode_numbers(self, aid: int) -> set[int]:
+        """Bazada bor qism raqamlari (orada tushib qolganlarini topish uchun)."""
+        raise NotImplementedError
+
+    async def set_total(self, aid: int, n: int) -> None:
+        """Anime kartasidagi jami qismlar sonini yangilaydi (kerak bo'lmasa — hech narsa qilmaydi)."""
+        return None
+
+    @property
+    def news_on(self) -> bool:
+        return bool(self.cfg.get("news", True))          # /targets da e'lonni o'chirish mumkin
 
     async def create(self, title: str, ctype: str, info: dict, ep_count: int, poster: bytes | None) -> int:
         raise NotImplementedError
@@ -155,10 +169,10 @@ class KaworaiTarget(Target):
             if row:
                 return row[0]
             key = norm_title(title)
-            first = key.split(" ")[0] if key else ""
+            first = title_token(title) or (key.split(" ")[0] if key else "")
             if len(first) < 3:
                 return None
-            cands = (await s.execute(select(Anime.id, Anime.title).where(Anime.title.ilike(f"%{first}%")).limit(60))).all()
+            cands = (await s.execute(select(Anime.id, Anime.title).where(Anime.title.ilike(f"%{first}%")).limit(200))).all()
         return next((i for i, t in cands if norm_title(t) == key), None)
 
     async def content_type_of(self, aid: int) -> str:
@@ -176,6 +190,25 @@ class KaworaiTarget(Target):
 
         async with AsyncSessionLocal() as s:
             return (await s.execute(select(func.max(Series.episode)).where(Series.anime_id == aid))).scalar() or 0
+
+    async def episode_numbers(self, aid: int) -> set[int]:
+        from sqlalchemy import select
+        from database.engine import AsyncSessionLocal
+        from database.models import Series
+
+        async with AsyncSessionLocal() as s:
+            rows = (await s.execute(select(Series.episode).where(Series.anime_id == aid))).all()
+        return {int(r[0]) for r in rows if r[0] is not None}
+
+    async def set_total(self, aid: int, n: int) -> None:
+        from database.engine import AsyncSessionLocal
+        from database.models import Anime
+
+        async with AsyncSessionLocal() as s:
+            a = await s.get(Anime, aid)
+            if a and (a.episodes_count or 0) != n:
+                a.episodes_count = n
+                await s.commit()
 
     async def create(self, title, ctype, info, ep_count, poster) -> int:
         from . import pipeline as p
@@ -290,10 +323,10 @@ class YumoraTarget(Target):
         if aid:
             return aid
         key = norm_title(title)
-        first = key.split(" ")[0] if key else ""
+        first = title_token(title) or (key.split(" ")[0] if key else "")
         if len(first) < 3:
             return None
-        rows = await pool.fetch("SELECT id, title FROM animes WHERE title ILIKE $1 LIMIT 60", f"%{first}%")
+        rows = await pool.fetch("SELECT id, title FROM animes WHERE title ILIKE $1 LIMIT 200", f"%{first}%")
         return next((r["id"] for r in rows if norm_title(r["title"]) == key), None)
 
     async def content_type_of(self, aid: int) -> str:
@@ -302,6 +335,10 @@ class YumoraTarget(Target):
     async def max_episode(self, aid: int) -> int:
         pool = await self._pool()
         return await pool.fetchval("SELECT COALESCE(MAX(number), 0) FROM episodes WHERE anime_id = $1", aid)
+
+    async def episode_numbers(self, aid: int) -> set[int]:
+        pool = await self._pool()
+        return {int(r["number"]) for r in await pool.fetch("SELECT number FROM episodes WHERE anime_id = $1", aid)}
 
     async def _poster_fid(self, poster: bytes) -> str | None:
         """Poster Yumora bot file_id si bo'lishi kerak: yuklash kanaliga yuborib file_id olamiz, so'ng o'chiramiz."""

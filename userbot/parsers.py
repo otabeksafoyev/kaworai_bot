@@ -60,6 +60,12 @@ def total_eps(text: str | None) -> int | None:
     return n or None
 
 
+def title_token(s: str | None) -> str | None:
+    """Bazadan nomzodlarni tez topish uchun nomdagi eng uzun so'z (kamida 4 harf)."""
+    words = [w for w in re.findall(r"[^\W_]+", (s or "").lower(), flags=re.UNICODE) if len(w) >= 4]
+    return max(words, key=len) if words else None
+
+
 def episode_no(caption: str | None) -> int | None:
     for p in EP_RE:
         m = p.search(caption or "")
