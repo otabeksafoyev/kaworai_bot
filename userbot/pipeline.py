@@ -22,7 +22,7 @@ from .postinfo import AI_TRUST, merge_info, post_info
 from .scoring import breakdown_text, match_percent
 from .runtime import rt
 from .source import SourceBlocked, fetch_from_source, source_from_post
-from .parsers import episode_no, total_eps
+from .parsers import episode_no, total_eps, with_season
 
 logger = logging.getLogger("userbot")
 
@@ -287,6 +287,8 @@ async def _process_post(client, msg, cfg: dict, attempt: int, bag: dict, prog) -
     if not (title and code):
         logger.info("O'tkazildi: nom/kod topilmadi (nom=%r, kod=%r) matn=%r", title, code, (msg.message or "")[:200])
         return  # anime posti emas
+    post_title = title                              # postdagi nom (manba bot bilan solishtirish va AI qidiruvi uchun)
+    title = with_season(title, msg.message)         # "Fasllar: 2" bo'lsa botdagi nom ham "<nom> 2 fasl"
     if cfg.get("mode") == "folder":                 # papka kanali: faqat bazadagi animening yetishmayotgan qismlari
         return await _process_folder_post(client, msg, cfg, attempt, prog, title, code)
     ctype = cfg.get("content_type", "anime")
@@ -302,7 +304,7 @@ async def _process_post(client, msg, cfg: dict, attempt: int, bag: dict, prog) -
     timings: dict = {}
     tcfgs = await targets.load_targets()
     if tcfgs:
-        bag["ai"] = asyncio.create_task(_timed_ai(eng or title, cfg.get("content_type", "anime"), timings))
+        bag["ai"] = asyncio.create_task(_timed_ai(eng or post_title, cfg.get("content_type", "anime"), timings))
     if msg.photo:
         bag["poster"] = asyncio.create_task(_download_poster(client, msg))
 
@@ -321,9 +323,9 @@ async def _process_post(client, msg, cfg: dict, attempt: int, bag: dict, prog) -
         return await rt.notify(f"✕ Manba botdan qismlar topilmadi — qo'shilmadi.\n<code>{esc(debug[:700])}</code>")
 
     # 2) nom tekshiruvi (post nomi == manba bot nomi)
-    if not same_title(title, info_text):
+    if not same_title(post_title, info_text):
         return await rt.notify(
-            f"✕ Nom mos kelmadi — qo'shilmadi.\nPost: <b>{esc(title)}</b>\nManba bot javobi:\n<code>{esc(info_text[:300])}</code>"
+            f"✕ Nom mos kelmadi — qo'shilmadi.\nPost: <b>{esc(post_title)}</b>\nManba bot javobi:\n<code>{esc(info_text[:300])}</code>"
         )
 
     # 3) inglizcha nom
@@ -331,7 +333,7 @@ async def _process_post(client, msg, cfg: dict, attempt: int, bag: dict, prog) -
         em = ENG_RE.search(info_text)
         eng = clean_line(em.group(1)) if em else None
     if not eng and await targets.load_targets():
-        eng = title      # avtomatik rejimda admindan so'ramaymiz: AI post nomi bilan qidiradi (topilmasa foiz past chiqadi)
+        eng = post_title      # avtomatik rejimda admindan so'ramaymiz: AI post nomi bilan qidiradi (topilmasa foiz past chiqadi)
     if not eng:
         eng = await rt.ask_text(f"⌕ <b>{esc(title)}</b> uchun inglizcha nomni yuboring:")
         if not eng:
@@ -749,49 +751,78 @@ async def _process_multi(client, msg, tcfgs: list[dict], title: str, code: str, 
     if not ts:
         return await rt.notify(f"✕ «{esc(title)}» ({esc(ctype)}) uchun yoqilgan nishon bot yo'q — qo'shilmadi.")
 
-    await step("◌ AI natijasini kutyapman...")
-    ai = {}
-    try:
-        if ai_task is not None:
-            tw = time.monotonic()
-            while not ai_task.done():
-                await asyncio.wait({ai_task}, timeout=AI_POLL)
-                if not ai_task.done():
-                    if time.monotonic() - tw > AI_TIMEOUT + AI_GRACE:        # zaxira: AI vazifasi o'zi tugamasa ham kutib o'tirmaymiz
-                        ai_task.cancel()
-                        logger.error("AI vazifasi %ss dan keyin ham tugamadi — post ma'lumoti bilan davom etaman", AI_TIMEOUT + AI_GRACE)
-                        break
-                    await step(f"◌ AI natijasini kutyapman... {round(time.monotonic() - tw)}s", True)
-            if ai_task.done() and not ai_task.cancelled():
-                ai = ai_task.result()
-        else:
-            ai = await _ai_info(eng, ctype)
-    except Exception:
-        logger.exception("AI xato")
-    ai = ai or {}
-    logger.info("[%s] AI natijasi olindi: topildi=%s", title, bool(ai.get("matched_title") or ai.get("desc") or ai.get("genres")))
-    post = post_info(msg.message or "")
-    ai_found = bool(ai.get("matched_title") or ai.get("desc") or ai.get("genres"))
-    if ai_found:
-        pct, parts = match_percent(title, eng, f"{msg.message or ''}\n{info_text}", ai)
-    else:
-        pct, parts = None, {}
-    info = merge_info(ai, post, pct)
-    logger.info("[%s] moslik=%s, nishonlar=%s", title, pct, [t.name for t in ts])
-    if not any(info.get(k) for k in REQUIRED):
-        return await rt.notify(f"✕ <b>{esc(title)}</b>: na AI, na postda ma'lumot (tavsif/janr/yil) topildi — hech qaysi botga qo'shilmadi.")
+    # 0) Qaysi botda bu anime allaqachon bor: to'liq bo'lsa tegmaymiz, yetishmayotgan botga qo'shamiz
+    kind: dict = {}
+    skipped: list[str] = []
+    for t in ts:
+        k = ("missing", None, 0)
+        try:
+            aid = await t.find_existing(title)
+            if aid is not None:
+                last = await t.max_episode(aid)
+                k = ("has_new" if (targets.new_episodes(episodes, last) or not final) else "complete", aid, last)
+        except Exception:
+            logger.warning("[%s] %s bazasini tekshirib bo'lmadi", title, t.name, exc_info=True)
+        kind[t.cfg["id"]] = k
+        if k[0] == "complete":
+            skipped.append(f"= {esc(t.name)}: «{esc(title)}» allaqachon bor (ID {k[1]}, {k[2]}-qismgacha) — qayta qo'shilmadi")
+    ts = [t for t in ts if kind[t.cfg["id"]][0] != "complete"]
+    if not ts:
+        if final:
+            await storage.mark_done(msg.chat_id, msg.id)
+        return await rt.notify(f"◈ <b>{esc(title)}</b> — hamma nishon botda allaqachon bor:\n" + "\n".join(skipped))
+    need_create = [t for t in ts if kind[t.cfg["id"]][0] == "missing"]
+    existing_ts = [t for t in ts if kind[t.cfg["id"]][0] == "has_new"]
 
-    if pct is None:                               # AI topmadi — postdagi ma'lumot bilan hamma nishonga qo'shamiz
-        ok_ts = list(ts)
-        lines = [f"◈ <b>{esc(title)}</b> — AI ma'lumot topmadi, postdagi ma'lumot ishlatiladi"]
-    else:
-        ok_ts = [t for t in ts if pct >= t.min_percent]
-        lines = [f"◈ <b>{esc(title)}</b> — moslik <b>{pct}%</b>", f"≡ {esc(breakdown_text(parts))}"]
-        if pct < AI_TRUST:
-            lines.append("! AI boshqa asarni topgan ko'rinadi — postdagi ma'lumot ishlatiladi")
-        lines += [f"✕ {esc(t.name)}: {pct}% < {t.min_percent}% — qo'shilmadi" for t in ts if t not in ok_ts]
-    if ai.get("note"):
-        lines.append(f"! AI: {esc(ai['note'])}")
+    ai, info, pct, parts = {}, {}, None, {}
+    ok_create: list = []
+    lines = [f"◈ <b>{esc(title)}</b> — botda bor, faqat yangi qismlar qo'shiladi"]
+    if need_create:
+        await step("◌ AI natijasini kutyapman...")
+        ai = {}
+        try:
+            if ai_task is not None:
+                tw = time.monotonic()
+                while not ai_task.done():
+                    await asyncio.wait({ai_task}, timeout=AI_POLL)
+                    if not ai_task.done():
+                        if time.monotonic() - tw > AI_TIMEOUT + AI_GRACE:        # zaxira: AI vazifasi o'zi tugamasa ham kutib o'tirmaymiz
+                            ai_task.cancel()
+                            logger.error("AI vazifasi %ss dan keyin ham tugamadi — post ma'lumoti bilan davom etaman", AI_TIMEOUT + AI_GRACE)
+                            break
+                        await step(f"◌ AI natijasini kutyapman... {round(time.monotonic() - tw)}s", True)
+                if ai_task.done() and not ai_task.cancelled():
+                    ai = ai_task.result()
+            else:
+                ai = await _ai_info(eng, ctype)
+        except Exception:
+            logger.exception("AI xato")
+        ai = ai or {}
+        logger.info("[%s] AI natijasi olindi: topildi=%s", title, bool(ai.get("matched_title") or ai.get("desc") or ai.get("genres")))
+        post = post_info(msg.message or "")
+        ai_found = bool(ai.get("matched_title") or ai.get("desc") or ai.get("genres"))
+        if ai_found:
+            pct, parts = match_percent(title, eng, f"{msg.message or ''}\n{info_text}", ai)
+        info = merge_info(ai, post, pct)
+        logger.info("[%s] moslik=%s, nishonlar=%s", title, pct, [t.name for t in ts])
+        names = ", ".join(t.name for t in need_create)
+        if not any(info.get(k) for k in REQUIRED):
+            lines = [f"✕ <b>{esc(title)}</b>: na AI, na postda ma'lumot (tavsif/janr/yil) topilmadi — yangi qo'shilmadi ({esc(names)})"]
+        elif pct is None:                         # AI topmadi — postdagi ma'lumot bilan hamma nishonga qo'shamiz
+            ok_create = list(need_create)
+            lines = [f"◈ <b>{esc(title)}</b> — AI ma'lumot topmadi, postdagi ma'lumot ishlatiladi"]
+        else:
+            ok_create = [t for t in need_create if pct >= t.min_percent]
+            lines = [f"◈ <b>{esc(title)}</b> — moslik <b>{pct}%</b>", f"≡ {esc(breakdown_text(parts))}"]
+            if pct < AI_TRUST:
+                lines.append("! AI boshqa asarni topgan ko'rinadi — postdagi ma'lumot ishlatiladi")
+            lines += [f"✕ {esc(t.name)}: {pct}% < {t.min_percent}% — qo'shilmadi" for t in need_create if t not in ok_create]
+        if existing_ts:
+            lines.append("= Botda bor (faqat yangi qismlar): " + esc(", ".join(t.name for t in existing_ts)))
+        if ai.get("note"):
+            lines.append(f"! AI: {esc(ai['note'])}")
+    ok_ts = [t for t in ts if t in ok_create or t in existing_ts]
+    lines += skipped
     if not ok_ts:
         return await rt.notify("\n".join(lines))
     await rt.notify("\n".join(lines) + "\n◌ Qo'shilyapti...")
@@ -810,6 +841,6 @@ async def _process_multi(client, msg, tcfgs: list[dict], title: str, code: str, 
         elif delivered:
             results.append("◌ News e'loni qolgan qismlar qo'shilgach bir marta chiqadi")
     spent = " • ".join(f"{k} {v}s" for k, v in timings.items())
-    await rt.notify(f"◈ <b>{esc(title)}</b> — natija:\n" + "\n".join(results)
+    await rt.notify(f"◈ <b>{esc(title)}</b> — natija:\n" + "\n".join(results + skipped)
                     + f"\n⏱ jami {round(time.monotonic() - t0)}s ({spent})")
     return ok_ts if delivered else None

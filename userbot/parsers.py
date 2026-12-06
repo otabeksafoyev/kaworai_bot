@@ -50,6 +50,27 @@ def parse_post(text: str) -> tuple[str | None, str | None, str | None]:
     return title or None, code, eng
 
 
+_SEASON_LINE = re.compile(r"(?i)fasl(?:lar)?(?:\s*soni)?\s*[:\-–—=]\s*(\d{1,2})")
+_SEASON_IN_TITLE = re.compile(
+    r"(?i)(?:\b\d{1,2}\s*[-–.]?\s*(?:fasl\w*|sezon\w*|season\w*|mavsum\w*)"
+    r"|\b(?:fasl|sezon|season|mavsum)\w*\s*[-–:]?\s*\d{1,2}\b)")
+
+
+def season_no(text: str | None) -> int | None:
+    """Postdagi 'Fasllar: 2' (topilmasa None)."""
+    m = _SEASON_LINE.search(text or "")
+    return int(m.group(1)) if m else None
+
+
+def with_season(title: str, text: str | None) -> str:
+    """Postda 'Fasllar: N' (N >= 2) bo'lsa va nomda fasl allaqachon ko'rsatilmagan bo'lsa — '<nom> N fasl'.
+    Nomda fasl bor bo'lsa ("Qora Klever 2 fasl", "... 2- fasli") yoki Fasllar: 1 bo'lsa — nom o'zgarmaydi."""
+    n = season_no(text)
+    if not title or not n or n < 2 or _SEASON_IN_TITLE.search(title):
+        return title
+    return f"{title} {n} fasl"
+
+
 _TOTAL_RE = re.compile(r"(?i)qismlar(?:\s*soni)?\s*[:\-–—=]\s*(\d{1,4})")
 
 
